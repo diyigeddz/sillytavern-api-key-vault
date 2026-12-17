@@ -24,14 +24,13 @@
     const marked = new Set();
     let ui = {};
     let expandedChannelId = null;
-    const expandedChannelManageIds = new Set();
-    const expandedKeyActionIds = new Set();
     let editingChannelId = null;
     let editingKeyId = null;
     let editingKeyChannelId = null;
     let launcherObserver = null;
     let launcherTimer = null;
     let searchTimer = null;
+    let undoTimer = null;
 
     function makeId(prefix) {
         if (globalThis.crypto?.randomUUID) return `${prefix}-${globalThis.crypto.randomUUID()}`;
@@ -576,7 +575,9 @@
         const titleWrap = createElement('div', 'akv-title-wrap');
         const title = createElement('h2', 'akv-title', '密钥仓库');
         const count = createElement('span', 'akv-count', '0 个渠道');
-        titleWrap.append(title, count);
+        const undo = makeButton('↶ 撤销', '撤销状态修改', 'akv-button akv-undo');
+        undo.hidden = true;
+        titleWrap.append(title, count, undo);
 
         const headerActions = createElement('div', 'akv-header-actions');
         const home = buildCapture();
@@ -634,7 +635,12 @@
         const channelEditorActions = createElement('div', 'akv-editor-actions');
         const cancelChannel = makeButton('取消', '取消编辑渠道', 'akv-button akv-muted');
         const saveChannel = makeButton('保存渠道', '保存渠道', 'akv-button akv-accent', 'submit');
-        channelEditorActions.append(cancelChannel, saveChannel);
+        const removeChannel = makeButton('删除渠道', '删除整个渠道及其 Key', 'akv-button akv-danger');
+        removeChannel.onclick = () => {
+            const channel = findChannel(editingChannelId);
+            if (channel) deleteChannel(channel);
+        };
+        channelEditorActions.append(removeChannel, cancelChannel, saveChannel);
         channelEditor.append(
             channelEditorTitle,
             makeField('渠道名称', channelName),
@@ -667,7 +673,13 @@
         const keyEditorActions = createElement('div', 'akv-editor-actions');
         const cancelKey = makeButton('取消', '取消编辑 Key', 'akv-button akv-muted');
         const saveKey = makeButton('保存 Key', '保存 Key', 'akv-button akv-accent', 'submit');
-        keyEditorActions.append(cancelKey, saveKey);
+        const removeKey = makeButton('删除 Key', '删除这把 Key', 'akv-button akv-danger');
+        removeKey.onclick = () => {
+            const channel = findChannel(editingKeyChannelId);
+            const key = channel?.keys.find(k => k.id === editingKeyId);
+            if (key) deleteKey(channel, key);
+        };
+        keyEditorActions.append(removeKey, cancelKey, saveKey);
         keyEditor.append(
             keyEditorTitle,
             makeField('Key 名称', keyName),
@@ -692,7 +704,7 @@
         ui = {
             overlay,
             sheet,
-            count,
+            count, undo,
             home, inbox, pendingButton, cards, tags, channelDefaults, keyDefaults,
             menu,
             toolbar,
@@ -843,6 +855,7 @@
 
     function showView(view) {
         if (!ui.list) return;
+        clearUndo();
         ui.toolbar.hidden = view !== 'list';
         ui.list.hidden = view !== 'list';
         ui.channelEditor.hidden = view !== 'channel';
@@ -865,7 +878,7 @@
         ui.channelStatus.value = channel?.status || 'active';
         ui.channelNotes.value = channel?.notes || '';
         showView('channel');
-        ui.channelName.focus();
+        ui.channelEditor.scrollTop = 0;
     }
 
     function saveChannelEditor(event) {
@@ -910,14 +923,14 @@
         editingKeyChannelId = channel.id;
         editingKeyId = key?.id || null;
         ui.keyEditorTitle.textContent = `编辑 ${key.name}`;
-        ui.keyName.value = key?.name || '';
+        ui.keyName.value = key.name;
         ui.keyValue.value = key.value;
         ui.keyStatus.value = key?.status || 'active';
         ui.keyDefaults.set(key);
         ui.keyExpiresAt.value = key?.expiresAt || '';
         ui.keyNotes.value = key?.notes || '';
         showView('key');
-        (ui.keyValue.value ? ui.keyName : ui.keyValue).focus();
+        ui.keyEditor.scrollTop = 0;
     }
 
     function saveKeyEditor(event) {
@@ -1020,7 +1033,6 @@
     function buildChannelCard(channel) {
         const card = createElement('article', 'akv-channel');
         card.dataset.id = channel.id;
-        if (channel.status === 'invalid') card.classList.add('is-invalid');
         const isExpanded = expandedChannelId === channel.id;
         if (isExpanded) card.classList.add('is-expanded');
 
@@ -1031,20 +1043,19 @@
         const name = createElement('span', 'akv-channel-name', channel.name);
         if (channel.pinned) titleLine.appendChild(createElement('span', 'akv-pin', '置顶'));
         titleLine.appendChild(name);
-        if (channel.source) titleLine.appendChild(makeTag(channel.source, 'source'));
-        for (const tag of channel.tags.slice(0, 4)) titleLine.appendChild(makeTag(tag, 'model'));
-        if (channel.tags.length > 4) titleLine.appendChild(createElement('span', 'akv-more-tags', `+${channel.tags.length - 4}`));
-        if (channel.status === 'invalid') titleLine.appendChild(createElement('span', 'akv-status-badge is-invalid', '渠道失效'));
+        const tags = createElement('span', 'akv-channel-tags');
+        if (channel.source) tags.appendChild(makeTag(channel.source, 'source'));
+        for (const tag of channel.tags.slice(0, 4)) tags.appendChild(makeTag(tag, 'model'));
+        if (channel.tags.length > 4) tags.appendChild(createElement('span', 'akv-more-tags', '+' + (channel.tags.length - 4)));
 
         const url = createElement('span', 'akv-channel-url', channel.url);
         const meta = createElement('span', 'akv-channel-meta', keyCountSummary(channel));
-        summaryText.append(titleLine, url, meta);
+        summaryText.append(titleLine, tags, url, meta);
         const chevron = createElement('span', 'akv-chevron', '⌄');
         summary.append(summaryText, chevron);
 
         const body = createElement('div', 'akv-channel-body');
         body.hidden = !isExpanded;
-        const urlRow = createElement('div', 'akv-channel-url-row');
         const urlValue = document.createElement('input');
         urlValue.type = 'text';
         urlValue.className = 'akv-channel-url-value';
@@ -1053,34 +1064,17 @@
         urlValue.spellcheck = false;
         urlValue.setAttribute('aria-label', `${channel.name} URL`);
         const fillUrlButton = makeButton('插入 URL', '只填入酒馆 URL 输入框', 'akv-button akv-url-fill');
-        urlRow.append(urlValue, fillUrlButton);
-        const manageOpen = expandedChannelManageIds.has(channel.id);
-        const manageToggle = makeButton('', '展开渠道管理', 'akv-manage-toggle');
-        manageToggle.setAttribute('aria-expanded', String(manageOpen));
-        const manageLabel = createElement('span', '', '渠道管理');
-        const manageHint = createElement('span', 'akv-manage-hint', channel.notes ? '备注 · 编辑 · 状态 · 删除' : '编辑 · 状态 · 删除');
-        const manageChevron = createElement('span', 'akv-manage-chevron', '⌄');
-        manageToggle.append(manageLabel, manageHint, manageChevron);
-        const managePanel = createElement('div', 'akv-manage-panel');
-        managePanel.hidden = !manageOpen;
         const notes = channel.notes ? createElement('div', 'akv-channel-notes', channel.notes) : null;
         const channelActions = createElement('div', 'akv-channel-actions');
         const editButton = makeButton('编辑渠道', '编辑渠道', 'akv-button akv-soft');
-        const toggleButton = makeButton(channel.status === 'invalid' ? '恢复渠道' : '标记失效', channel.status === 'invalid' ? '恢复渠道' : '标记渠道失效', 'akv-button akv-soft');
-        const deleteButton = makeButton('删除渠道', '删除整个渠道', 'akv-button akv-danger');
         const pin = makeButton(channel.pinned ? '取消置顶' : '置顶', '切换置顶', 'akv-button');
         pin.onclick = () => {
             channel.pinned = !channel.pinned;
             if (saveState()) renderList();
         };
-        channelActions.append(editButton, pin, toggleButton, deleteButton);
-        if (notes) managePanel.appendChild(notes);
-        managePanel.appendChild(channelActions);
+        channelActions.append(fillUrlButton, pin, editButton);
 
-        const keysHeader = createElement('div', 'akv-keys-header');
-        const keysTitle = createElement('strong', '', `Keys · ${channel.keys.length}`);
         const addKeyButton = makeButton('＋', '给 ' + channel.name + ' 添加 Key', 'akv-icon-button akv-add');
-        keysHeader.append(keysTitle);
         const keyList = createElement('div', 'akv-key-list');
         function showKeys() {
             if (keyList.childElementCount) return;
@@ -1092,9 +1086,11 @@
         }
         if (isExpanded) showKeys();
 
-        body.append(urlRow, manageToggle, managePanel, keysHeader, keyList);
+        body.append(urlValue, channelActions);
+        if (notes) body.appendChild(notes);
+        body.appendChild(keyList);
         const head = createElement('div', 'akv-channel-head');
-        head.append(summary, addKeyButton);
+        head.append(summary, makeStatusButton(channel, null, card), addKeyButton);
         card.append(head, body);
         if (supplement?.fixed === channel.id) {
             head.after(supplement.box);
@@ -1107,16 +1103,7 @@
         });
         urlValue.addEventListener('click', () => urlValue.select());
         fillUrlButton.addEventListener('click', () => fillUrlIntoSillyTavern(channel));
-        manageToggle.addEventListener('click', () => {
-            const open = managePanel.hidden;
-            managePanel.hidden = !open;
-            manageToggle.setAttribute('aria-expanded', String(open));
-            if (open) expandedChannelManageIds.add(channel.id);
-            else expandedChannelManageIds.delete(channel.id);
-        });
         editButton.addEventListener('click', () => openChannelEditor(channel));
-        toggleButton.addEventListener('click', () => toggleChannelStatus(channel));
-        deleteButton.addEventListener('click', () => deleteChannel(channel));
         addKeyButton.onclick = () => {
             if (supplement?.fixed === channel.id) dismissSupplement();
             else openSupplement(channel, card);
@@ -1169,23 +1156,13 @@
     }
 
     function buildKeyCard(channel, key) {
-        const status = getKeyDisplayStatus(key);
-        const card = createElement('div', `akv-key-card is-${status}`);
+        const card = createElement('div', 'akv-key-card');
         const top = createElement('div', 'akv-key-top');
         const name = createElement('strong', 'akv-key-name', key.name);
-        const badges = createElement('span', 'akv-key-badges');
-        badges.appendChild(createElement('span', `akv-status-badge is-${status}`, statusLabel(status)));
         const cycle = key.refreshDay ? nextRefreshLabel(key.refreshDay)
             : key.cycle === 'daily' ? '每日刷新' : key.cycle === 'once' ? '一次性' : '';
-        if (cycle) badges.appendChild(createElement('span', 'akv-mini-badge', cycle));
-        if (key.expiresAt) badges.appendChild(createElement('span', 'akv-mini-badge', expiryLabel(key.expiresAt)));
-        const actionOpen = expandedKeyActionIds.has(key.id);
-        const actionToggle = makeButton('', `展开 ${key.name} 的操作`, 'akv-key-toggle');
-        actionToggle.setAttribute('aria-expanded', String(actionOpen));
-        actionToggle.append(createElement('span', '', '操作'), createElement('span', 'akv-key-toggle-chevron', '⌄'));
-        const topRight = createElement('span', 'akv-key-top-right');
-        topRight.append(badges, actionToggle);
-        top.append(name, topRight);
+        const edit = makeButton('编辑', '编辑 ' + key.name, 'akv-key-action akv-edit-key');
+        top.append(name, makeStatusButton(channel, key, card), edit);
 
         const value = document.createElement('input');
         value.type = 'text';
@@ -1195,41 +1172,24 @@
         value.spellcheck = false;
         value.setAttribute('aria-label', `${key.name} 明文`);
 
-        const details = createElement('div', 'akv-key-details');
-        details.hidden = !actionOpen;
-        const balance = buildBalanceLine(key);
         const notes = key.notes ? createElement('div', 'akv-key-notes', key.notes) : null;
         const actions = createElement('div', 'akv-key-actions');
         const readBalanceButton = makeButton('读取额度', '读取这把 Key 的额度', 'akv-key-action akv-key-balance');
         const fill = makeButton('插入 Key', '只填入酒馆密钥输入框', 'akv-key-action akv-fill');
         const copy = makeButton('复制', '复制到系统剪贴板', 'akv-key-action');
-        const edit = makeButton('编辑', '编辑 Key', 'akv-key-action');
-        const toggle = makeButton(key.status === 'invalid' ? '恢复' : '失效', key.status === 'invalid' ? '恢复 Key' : '标记 Key 失效', 'akv-key-action');
-        const remove = makeButton('删除', '删除 Key', 'akv-key-action akv-key-delete');
-        actions.append(readBalanceButton, fill, copy, edit, toggle, remove);
+        actions.append(fill, copy, readBalanceButton);
 
         card.append(top, value);
         const policy = [cycle, key.grant && '赠送 ' + key.grant, key.expiresAt && expiryLabel(key.expiresAt)].filter(Boolean);
-        if (policy.length) details.appendChild(createElement('div', 'akv-policy', policy.join(' · ')));
-        details.appendChild(balance);
-        if (notes) details.appendChild(notes);
-        details.appendChild(actions);
-        card.appendChild(details);
-
+        if (policy.length) card.appendChild(createElement('div', 'akv-policy', policy.join(' · ')));
+        if (notes) card.appendChild(notes);
+        if (key.balance.status !== 'idle') card.appendChild(buildBalanceLine(key));
+        card.appendChild(actions);
         value.addEventListener('click', () => value.select());
-        actionToggle.addEventListener('click', () => {
-            const open = details.hidden;
-            details.hidden = !open;
-            actionToggle.setAttribute('aria-expanded', String(open));
-            if (open) expandedKeyActionIds.add(key.id);
-            else expandedKeyActionIds.delete(key.id);
-        });
         readBalanceButton.addEventListener('click', () => void readBalance(channel.id, key.id));
         fill.addEventListener('click', () => fillKeyIntoSillyTavern(channel, key));
         copy.addEventListener('click', () => void copyText(key.value));
         edit.addEventListener('click', () => openKeyEditor(channel, key));
-        toggle.addEventListener('click', () => toggleKeyStatus(channel, key));
-        remove.addEventListener('click', () => deleteKey(channel, key));
         return card;
     }
 
@@ -1290,12 +1250,58 @@
         if (expand) requestAnimationFrame(() => card.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
     }
 
-    function toggleChannelStatus(channel) {
-        channel.status = channel.status === 'invalid' ? 'active' : 'invalid';
-        channel.updatedAt = new Date().toISOString();
-        if (!saveState()) return;
-        renderList();
-        toast(channel.status === 'invalid' ? '渠道已标记失效' : '渠道已恢复');
+    // Keep the user's place while marking several rows in succession.
+    function clearUndo() {
+        clearTimeout(undoTimer);
+        ui.undo.hidden = true;
+        ui.undo.onclick = null;
+        ui.count.hidden = false;
+    }
+
+    function makeStatusButton(channel, key, card) {
+        const item = key || channel;
+        const button = makeButton('', '', 'akv-switch');
+        function paint() {
+            const status = key ? getKeyDisplayStatus(key) : channel.status;
+            const action = status === 'expired' ? '修改到期日期' : status === 'invalid' ? '恢复' : '标为失效';
+            button.textContent = statusLabel(status);
+            button.dataset.status = status;
+            button.title = item.name + ' · ' + action;
+            button.setAttribute('aria-label', item.name + '，' + statusLabel(status) + '，点击' + action);
+            card.classList.toggle('is-invalid', status === 'invalid');
+            card.classList.toggle('is-expired', status === 'expired');
+            card.classList.toggle('is-active', status === 'active');
+        }
+        function refresh() {
+            if (!card.isConnected || !matchesChannelFilter(channel, ui.filter.value)) renderList();
+            else paint();
+        }
+        button.onclick = () => {
+            if (key && getKeyDisplayStatus(key) === 'expired') {
+                openKeyEditor(channel, key);
+                ui.keyExpiresAt.focus();
+                return;
+            }
+            const before = item.status;
+            const after = before === 'invalid' ? 'active' : 'invalid';
+            item.status = after;
+            if (!saveState()) return;
+            refresh();
+            clearUndo();
+            ui.count.hidden = true;
+            ui.undo.hidden = false;
+            ui.undo.title = '撤销对 ' + item.name + ' 的状态修改';
+            ui.undo.setAttribute('aria-label', ui.undo.title);
+            ui.undo.onclick = () => {
+                clearUndo();
+                if (findChannel(channel.id) !== channel || (key && !channel.keys.includes(key)) || item.status !== after) return;
+                item.status = before;
+                if (saveState()) refresh();
+            };
+            undoTimer = setTimeout(clearUndo, 6000);
+        };
+        paint();
+        return button;
     }
 
     function deleteChannel(channel) {
@@ -1306,17 +1312,9 @@
         state.channels = state.channels.filter(entry => entry.id !== channel.id);
         if (expandedChannelId === channel.id) expandedChannelId = null;
         if (!saveState()) return;
-        renderList();
+        editingChannelId = null;
+        showView('list');
         toast('整个渠道已删除');
-    }
-
-    function toggleKeyStatus(channel, key) {
-        key.status = key.status === 'invalid' ? 'active' : 'invalid';
-        key.updatedAt = new Date().toISOString();
-        channel.updatedAt = key.updatedAt;
-        if (!saveState()) return;
-        renderList();
-        toast(key.status === 'invalid' ? 'Key 已标记失效' : 'Key 已恢复');
     }
 
     function deleteKey(channel, key) {
@@ -1324,7 +1322,8 @@
         channel.keys = channel.keys.filter(entry => entry.id !== key.id);
         channel.updatedAt = new Date().toISOString();
         if (!saveState()) return;
-        renderList();
+        editingKeyId = editingKeyChannelId = null;
+        showView('list');
         toast('Key 已删除');
     }
 
@@ -1438,7 +1437,6 @@
 
         key.balance = { status: 'loading', text: '正在尝试读取…', detail: '', checkedAt: '' };
         if (!saveState()) return;
-        expandedKeyActionIds.add(key.id);
         renderList();
 
         const candidates = buildBalanceCandidates(channel.url);
@@ -1485,7 +1483,6 @@
         };
         if (!saveState()) return;
         expandedChannelId = channel.id;
-        expandedKeyActionIds.add(key.id);
         renderList();
         if (status === 'ok') toast(`${key.name}：${text}`);
         else toast(`${key.name}：${text}`, status === 'error' ? 'error' : 'info');
@@ -1677,7 +1674,7 @@
             launcherTimer = setTimeout(ensureLauncher, 120);
         });
         launcherObserver.observe(document.body, { childList: true, subtree: true });
-        console.info(`[${EXTENSION_ID}] ready v0.4.0`);
+        console.info(`[${EXTENSION_ID}] ready v0.4.1`);
     }
 
     if (document.readyState === 'loading') {
