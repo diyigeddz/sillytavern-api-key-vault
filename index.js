@@ -18,7 +18,10 @@
         'input[data-secret-key="api_key_custom"]',
     ];
 
+    let storedSnapshot;
     let state = loadState();
+    let supplement = null;
+    const marked = new Set();
     let ui = {};
     let expandedChannelId = null;
     const expandedChannelManageIds = new Set();
@@ -37,13 +40,40 @@
 
     function loadState() {
         try {
-            const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
-            const channels = Array.isArray(parsed.channels) ? parsed.channels : [];
-            return { version: 2, channels: channels.map(normalizeChannel) };
-        } catch (error) {
-            console.warn(`[${EXTENSION_ID}] Could not read storage`, error);
-            return { version: 2, channels: [] };
+            const raw = localStorage.getItem(STORAGE_KEY);
+            const data = raw === null ? { channels: [] } : JSON.parse(raw);
+            const validKey = k => k && typeof k.value === 'string';
+            if (!Array.isArray(data.channels) || Number(data.version) > 3 ||
+                !data.channels.every(c => c && Array.isArray(c.keys) && c.keys.every(validKey)) ||
+                (data.pending !== undefined && !(Array.isArray(data.pending) && data.pending.every(validKey)))) {
+                throw new Error('Unknown vault format');
+            }
+            const result = {
+                ...data, version: 3, channels: data.channels.map(normalizeChannel),
+                pending: (data.pending || []).map(normalizeKey),
+            };
+            storedSnapshot = raw;
+            return result;
+        } catch {
+            storedSnapshot = undefined;
+            return { version: 3, channels: [], pending: [] };
         }
+    }
+
+    function cycleOf(raw, day) {
+        if (['daily', 'once', 'none', 'monthly'].includes(raw?.cycle)) return raw.cycle;
+        return day ? 'monthly' : 'none';
+    }
+
+    function settingsOf(raw) {
+        const n = Number(raw?.refreshDay);
+        const day = Number.isInteger(n) && n >= 1 && n <= 31 ? n : null;
+        const cycle = cycleOf(raw, day);
+        return {
+            cycle,
+            refreshDay: cycle === 'monthly' ? day || 1 : null,
+            grant: String(raw?.grant ?? '').slice(0, 80),
+        };
     }
 
     function normalizeChannel(raw) {
@@ -54,6 +84,10 @@
             keys[0].balance = legacyBalance;
         }
         return {
+            ...raw,
+            pinned: raw?.pinned === true,
+            lastAdded: raw?.lastAdded || keys.reduce((time, k) => k.createdAt > time ? k.createdAt : time, '') || raw?.createdAt || now,
+            defaults: settingsOf(raw?.defaults),
             id: typeof raw?.id === 'string' ? raw.id : makeId('channel'),
             name: String(raw?.name || '未命名渠道').slice(0, 100),
             url: String(raw?.url || '').trim(),
@@ -69,13 +103,13 @@
 
     function normalizeKey(raw) {
         const now = new Date().toISOString();
-        const day = Number(raw?.refreshDay);
         return {
+            ...raw,
             id: typeof raw?.id === 'string' ? raw.id : makeId('key'),
             name: String(raw?.name || '未命名 Key').slice(0, 100),
             value: String(raw?.value || ''),
             status: raw?.status === 'invalid' ? 'invalid' : 'active',
-            refreshDay: Number.isInteger(day) && day >= 1 && day <= 31 ? day : null,
+            ...settingsOf(raw),
             expiresAt: /^\d{4}-\d{2}-\d{2}$/.test(String(raw?.expiresAt || '')) ? String(raw.expiresAt) : '',
             notes: String(raw?.notes || '').slice(0, 1000),
             balance: normalizeBalance(raw?.balance),
@@ -94,14 +128,23 @@
     }
 
     function saveState() {
+        let error = '保存失败，请检查浏览器本地存储空间';
         try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-            return true;
-        } catch (error) {
-            console.error(`[${EXTENSION_ID}] Could not save storage`, error);
-            toast('保存失败，浏览器本地空间可能已满', 'error');
-            return false;
+            if (storedSnapshot === undefined || localStorage.getItem(STORAGE_KEY) !== storedSnapshot) {
+                error = '本地数据已变化或无法读取，已停止写入，请重新打开仓库';
+            } else {
+                const next = JSON.stringify(state);
+                localStorage.setItem(STORAGE_KEY, next);
+                storedSnapshot = next;
+                return true;
+            }
+        } catch {
+            // Keep the last successful local snapshot intact.
         }
+        state = loadState();
+        if (ui.list) showView('list');
+        toast(error, 'error');
+        return false;
     }
 
     function loadTheme() {
@@ -137,12 +180,383 @@
 
     function toast(message, kind = 'ok') {
         const node = createElement('div', `akv-toast akv-toast-${kind}`, message);
-        document.body.appendChild(node);
+        (ui.overlay?.open ? ui.overlay : document.body).appendChild(node);
         requestAnimationFrame(() => node.classList.add('is-visible'));
         setTimeout(() => {
             node.classList.remove('is-visible');
             setTimeout(() => node.remove(), 220);
         }, 2100);
+    }
+
+    // Match whole endpoints, keeping path case, non-default ports and query parameters.
+    function endpoint(value) {
+        if (!/^https?:\/\/[^\s\\]+$/i.test(value)) return '';
+        try {
+            const url = new URL(value);
+            if (url.username || url.password || value.includes('#')) return '';
+            return url.origin + url.pathname.replace(/\/$/, '') + url.search;
+        } catch {
+            return '';
+        }
+    }
+
+    function usableKey(value) {
+        return value && !/[\s\u0000-\u001f]/.test(value) &&
+            !/[*•●…]|\.{3}|^x{6,}$|^\[?redacted\]?$|^undefined$|^null$/i.test(value);
+    }
+
+    function parseEntry(raw) {
+        const values = [];
+        let url = '';
+        // Accept plain lines and common URL / Key labels. Never discard an unparsed line.
+        for (let line of raw.split(/\r?\n/)) {
+            line = line.trim();
+            if (!line) continue;
+            line = line.replace(/^(?:base[ _-]?url|url|接口地址|地址|api[ _-]?key|key|密钥|authorization)\s*[:：=]\s*/i, '')
+                .replace(/^Bearer\s+/i, '');
+            const match = line.match(/^https?:\/\/\S+/i);
+            if (match) {
+                if (!endpoint(match[0])) throw Error('请检查 URL，需以 http:// 或 https:// 开头');
+                if (url && endpoint(url) !== endpoint(match[0])) throw Error('一次只收一个地址，请把不同站点分开保存');
+                url = match[0];
+                line = line.slice(url.length).trim().replace(/^(?:api[ _-]?key|key|密钥)\s*[:：=]\s*/i, '');
+                if (!line) continue;
+            }
+            if (!usableKey(line) || line.includes('://') || /^https?:/i.test(line)) {
+                throw Error('请检查内容，每行放一把完整 Key，URL 可单独一行');
+            }
+            values.push(line);
+        }
+        if (!url && !values.length) throw Error('先粘贴 URL 或 Key');
+        return { url, values };
+    }
+
+    function resolveTarget(url, fixed) {
+        if (fixed) {
+            const target = findChannel(fixed);
+            if (!target) throw Error('找不到这个渠道，请重新选择');
+            if (url && endpoint(url) !== endpoint(target.url)) throw Error('地址和所选渠道不同，请检查后再存');
+            return target;
+        }
+        if (!url) return null;
+        const id = endpoint(url);
+        if (!id) throw Error('请检查 URL，需以 http:// 或 https:// 开头');
+        const matches = state.channels.filter(c => endpoint(c.url) === id);
+        if (matches.length > 1) throw Error('有多个同地址渠道，请点目标渠道旁的 ＋ 或直接选择渠道');
+        return matches[0] || normalizeChannel({ url, name: new URL(url).host });
+    }
+
+    function nextNumber(keys) {
+        return keys.reduce((max, k) => {
+            const n = Number(/^Key (\d+)$/.exec(k.name)?.[1]);
+            return Number.isSafeInteger(n) && n < 1e9 ? Math.max(max, n) : max;
+        }, keys.length) + 1;
+    }
+
+    function collect({ url, values }, fixed = '', moving = false) {
+        const target = resolveTarget(url, fixed);
+        if (fixed && !values.length) throw Error('请粘贴要补充的 Key');
+        if (moving && !target) throw Error('请选择渠道或输入 URL');
+        const isNew = target && !state.channels.includes(target);
+        const keys = target ? target.keys : state.pending;
+        const seen = new Set(keys.map(k => k.value));
+        let number = nextNumber(keys);
+        const now = new Date().toISOString();
+        const additions = [];
+        for (const value of values) {
+            if (seen.has(value)) continue;
+            seen.add(value);
+            additions.push(normalizeKey({
+                ...target?.defaults, name: 'Key ' + number++, value, createdAt: now, updatedAt: now,
+            }));
+        }
+        if (isNew) state.channels.push(target);
+        if (additions.length) {
+            for (const item of additions) keys.push(item);
+            if (target) target.lastAdded = target.updatedAt = now;
+        }
+        if (moving) {
+            // Remove only explicitly selected entries already represented at the destination.
+            state.pending = state.pending.filter(k => !marked.has(k.id) || !seen.has(k.value));
+        }
+        if ((isNew || additions.length || moving) && !saveState()) return false;
+        const skipped = values.length - additions.length;
+        const label = target?.name || '待整理';
+        const result = values.length ? '新增 ' + additions.length + ' 把' : isNew ? '渠道已创建' : '渠道已存在';
+        toast(label + ' · ' + result + (skipped ? ' · 跳过 ' + skipped + ' 把重复' : ''));
+        return true;
+    }
+
+    function saveEntry(entry, fixed) {
+        try {
+            if (!collect(entry, fixed)) return false;
+            if (!fixed) {
+                ui.search.value = '';
+                ui.filter.value = 'all';
+            }
+            renderList();
+            return true;
+        } catch (error) {
+            toast(error.message, 'error');
+            return false;
+        }
+    }
+
+    function buildCapture(channel = null) {
+        const box = createElement('section', 'akv-capture');
+        const input = createElement('textarea', 'akv-textarea akv-paste');
+        input.placeholder = channel ? '粘贴新 Key，每行一把' : '粘贴 URL 或 Key，可分行批量保存';
+        input.setAttribute('aria-label', input.placeholder);
+        input.autocomplete = 'off';
+        input.spellcheck = false;
+        input.autocapitalize = 'off';
+        input.setAttribute('autocorrect', 'off');
+        input.rows = 2;
+        const row = createElement('div', 'akv-row');
+        const hint = createElement('span', 'akv-hint');
+        const save = makeButton('保存', '保存粘贴内容', 'akv-button akv-accent');
+        const fixed = channel?.id || '';
+        function update() {
+            const raw = input.value.trim();
+            save.disabled = !raw;
+            hint.classList.remove('akv-alert');
+            hint.textContent = channel ? '补充至 ' + channel.name : '';
+            if (!raw) return;
+            try {
+                const entry = parseEntry(raw);
+                const target = resolveTarget(entry.url, fixed);
+                hint.textContent = (target?.name || '待整理') + ' · ' +
+                    (entry.values.length ? entry.values.length + ' 把' : '仅地址');
+            } catch (error) {
+                hint.classList.add('akv-alert');
+                hint.textContent = error.message;
+            }
+        }
+        if (channel) {
+            const close = makeButton('完成', '收起补充栏', 'akv-button');
+            close.onclick = () => dismissSupplement();
+            row.append(close);
+        } else {
+            const current = makeButton('收藏当前', '读取酒馆自定义 URL 和明文 Key 并保存', 'akv-button akv-url-fill');
+            current.onclick = () => {
+                const url = readPageValue(URL_SELECTORS).trim();
+                const value = readPageValue(KEY_SELECTORS).trim();
+                if (!url || !usableKey(value) || !endpoint(url)) {
+                    if (!input.value.trim() && endpoint(url)) {
+                        input.value = url + '\n';
+                        update();
+                    }
+                    toast(!endpoint(url) ? '没读到有效的自定义 URL，请手动粘贴' : '只读到地址，请补上完整 Key 再保存', 'info');
+                    return;
+                }
+                saveEntry({ url, values: [value] }, '');
+            };
+            row.append(current);
+        }
+        row.append(hint, save);
+        box.append(input, row);
+        input.addEventListener('input', update);
+        save.onclick = () => {
+            try {
+                if (!saveEntry(parseEntry(input.value), fixed)) return;
+                input.value = '';
+                update();
+                if (fixed) box.scrollIntoView({ block: 'nearest' });
+            } catch (error) {
+                toast(error.message, 'error');
+            }
+        };
+        update();
+        return { box, input, update, fixed };
+    }
+
+    function dismissSupplement() {
+        if (!supplement) return true;
+        if (supplement.input.value.trim() && !window.confirm('放弃这次还没保存的 Key？')) return false;
+        supplement.box.remove();
+        supplement = null;
+        return true;
+    }
+
+    function openSupplement(channel, card) {
+        if (supplement?.fixed !== channel.id) {
+            if (!dismissSupplement()) return;
+            supplement = buildCapture(channel);
+        }
+        card.querySelector('.akv-channel-head').after(supplement.box);
+        supplement.box.scrollIntoView({ block: 'nearest' });
+        supplement.input.focus({ preventScroll: true });
+    }
+
+    function sortedChannels() {
+        return [...state.channels].sort((a, b) => Number(b.pinned) - Number(a.pinned) ||
+            Number(a.status === 'invalid') - Number(b.status === 'invalid') ||
+            String(b.lastAdded).localeCompare(String(a.lastAdded)));
+    }
+
+    function buildPending() {
+        const panel = createElement('section', 'akv-pending');
+        const bar = createElement('div', 'akv-row');
+        const back = makeButton('‹ 返回', '返回密钥仓库', 'akv-button');
+        const count = createElement('strong', 'akv-hint');
+        const all = makeButton('全选', '全选或取消全选', 'akv-button');
+        const remove = makeButton('删除', '删除选中的暂存 Key', 'akv-button akv-danger');
+        bar.append(back, count, all, remove);
+        const rows = createElement('div', 'akv-pending-list');
+        const controls = createElement('div', 'akv-pending-controls');
+        const destination = createElement('select', 'akv-input');
+        destination.setAttribute('aria-label', '移入渠道');
+        const url = makeInput('输入新站或已有渠道的 URL', 10000);
+        url.type = 'url';
+        url.hidden = true;
+        const move = makeButton('移入', '将选中的 Key 移入渠道', 'akv-button akv-accent');
+        controls.append(destination, move, url);
+        panel.append(bar, rows, controls);
+        back.onclick = () => showView('list');
+        destination.onchange = () => {
+            url.hidden = destination.value !== 'new';
+            if (!url.hidden) url.focus();
+        };
+        function sync() {
+            count.textContent = '待整理 ' + marked.size + '/' + state.pending.length;
+            all.textContent = marked.size === state.pending.length ? '取消全选' : '全选';
+            move.disabled = remove.disabled = !marked.size;
+            for (const row of rows.children) {
+                const checked = marked.has(row.dataset.keyId);
+                row.setAttribute('aria-pressed', String(checked));
+                row.firstChild.textContent = checked ? '✓' : '○';
+            }
+        }
+        function item(key) {
+            const row = makeButton('', '选择 ' + key.name, 'akv-pending-item');
+            row.dataset.keyId = key.id;
+            const stamp = createElement('span', 'akv-stamp', key.name + ' · ' + formatShortDate(key.createdAt));
+            const value = createElement('span', 'akv-plain', key.value);
+            row.append(createElement('span', 'akv-check'), stamp, value);
+            let timer, x, y, held = false;
+            const cancel = () => clearTimeout(timer);
+            row.onpointerdown = e => {
+                if (!e.isPrimary || e.button !== 0) return;
+                held = false;
+                x = e.clientX;
+                y = e.clientY;
+                cancel();
+                timer = setTimeout(() => {
+                    held = true;
+                    marked.add(key.id);
+                    sync();
+                }, 320);
+            };
+            row.onpointermove = e => {
+                if (Math.hypot(e.clientX - x, e.clientY - y) > 9) cancel();
+            };
+            row.onpointerup = row.onpointerleave = row.onpointercancel = cancel;
+            row.oncontextmenu = e => e.preventDefault();
+            row.onclick = e => {
+                if (held && e.detail) { held = false; return; }
+                if (marked.has(key.id)) marked.delete(key.id);
+                else marked.add(key.id);
+                sync();
+            };
+            return row;
+        }
+        function refresh() {
+            marked.clear();
+            destination.replaceChildren(new Option('选择已有渠道…', ''), new Option('＋ 输入 URL', 'new'));
+            for (const channel of sortedChannels()) {
+                destination.append(new Option(channel.name + ' · ' + channel.url, 'id:' + channel.id));
+            }
+            destination.value = state.channels.length ? '' : 'new';
+            url.hidden = !!state.channels.length;
+            url.value = '';
+            rows.replaceChildren(...state.pending.slice().reverse().map(item));
+            rows.scrollTop = 0;
+            sync();
+        }
+        all.onclick = () => {
+            if (marked.size === state.pending.length) marked.clear();
+            else for (const k of state.pending) marked.add(k.id);
+            sync();
+        };
+        remove.onclick = () => {
+            if (!marked.size || !window.confirm('确定删除选中的 ' + marked.size + ' 把暂存 Key？')) return;
+            state.pending = state.pending.filter(k => !marked.has(k.id));
+            const saved = saveState();
+            if (!saved || !state.pending.length) showView('list');
+            else refresh();
+        };
+        move.onclick = () => {
+            const values = state.pending.filter(k => marked.has(k.id)).map(k => k.value);
+            if (!values.length) return;
+            const fixed = destination.value.startsWith('id:') ? destination.value.slice(3) : '';
+            const address = destination.value === 'new' ? url.value.trim() : '';
+            try {
+                if (!collect({ url: address, values }, fixed, true)) return;
+                ui.search.value = '';
+                ui.filter.value = 'all';
+                if (!state.pending.length) showView('list');
+                else refresh();
+            } catch (error) {
+                toast(error.message, 'error');
+            }
+        };
+        return { panel, refresh };
+    }
+
+    function buildDefaults() {
+        const wrap = createElement('div', 'akv-defaults');
+        const cycle = createElement('select', 'akv-input');
+        cycle.append(new Option('不设置', 'none'), new Option('每日', 'daily'),
+            new Option('每月', 'monthly'), new Option('一次性', 'once'));
+        const day = makeInput('1–31', 2);
+        day.type = 'number';
+        day.min = '1';
+        day.max = '31';
+        const dayField = makeField('每月几号', day);
+        function sync() {
+            day.disabled = dayField.hidden = cycle.value !== 'monthly';
+            day.required = !day.disabled;
+            if (!day.disabled && !day.value) day.value = '1';
+        }
+        cycle.onchange = sync;
+        const grant = makeInput('如 50 credits', 80);
+        wrap.append(makeField('刷新周期', cycle), dayField, makeField('赠送额度', grant));
+        return {
+            wrap,
+            set(data) {
+                const config = settingsOf(data);
+                cycle.value = config.cycle;
+                day.value = config.refreshDay || '';
+                grant.value = config.grant;
+                sync();
+            },
+            get() {
+                return settingsOf({ cycle: cycle.value, refreshDay: day.value, grant: grant.value.trim() });
+            },
+        };
+    }
+
+    function tagChooser(input) {
+        const group = createElement('div', 'akv-choices');
+        function refresh() {
+            const active = parseTags(input.value);
+            const options = new Set(['4C', 'Gemini', 'Claude', 'GPT', 'DeepSeek', 'Kimi',
+                ...active, ...state.channels.flatMap(c => c.tags)]);
+            group.replaceChildren();
+            for (const tag of [...options].slice(0, 18)) {
+                const button = makeButton(tag, tag, 'akv-button');
+                button.setAttribute('aria-pressed', String(active.includes(tag)));
+                button.onclick = () => {
+                    const next = active.includes(tag) ? active.filter(t => t !== tag) : [...active, tag];
+                    if (next.length > 30) return toast('最多 30 个标签', 'info');
+                    input.value = next.join(', ');
+                    refresh();
+                };
+                group.append(button);
+            }
+        }
+        input.oninput = refresh;
+        return { group, refresh };
     }
 
     function buildUi() {
@@ -165,7 +579,11 @@
         titleWrap.append(title, count);
 
         const headerActions = createElement('div', 'akv-header-actions');
-        const addChannelButton = makeButton('＋', '新建渠道', 'akv-icon-button akv-primary-icon');
+        const home = buildCapture();
+        const inbox = buildPending();
+        const pendingButton = makeButton('待整理', '整理暂存的 Key', 'akv-button akv-inbox');
+        const channelDefaults = buildDefaults();
+        const keyDefaults = buildDefaults();
         const themeButton = makeButton('☾', '切换到夜间模式', 'akv-icon-button akv-theme-button');
         applyTheme(sheet, themeButton, loadTheme());
         const menuWrap = createElement('div', 'akv-menu-wrap');
@@ -178,7 +596,7 @@
         menu.append(refreshAllButton, importButton, exportButton);
         menuWrap.append(menuButton, menu);
         const closeButton = makeButton('×', '关闭', 'akv-icon-button');
-        headerActions.append(addChannelButton, themeButton, menuWrap, closeButton);
+        headerActions.append(themeButton, menuWrap, closeButton);
         header.append(titleWrap, headerActions);
 
         const toolbar = createElement('div', 'akv-toolbar');
@@ -195,15 +613,18 @@
 
         const main = createElement('main', 'akv-main');
         const list = createElement('div', 'akv-list');
+        const cards = createElement('div', 'akv-cards');
+        list.append(home.box, pendingButton, cards);
 
         const channelEditor = createElement('form', 'akv-editor');
         channelEditor.hidden = true;
-        const channelEditorTitle = createElement('div', 'akv-editor-title', '新建渠道');
+        const channelEditorTitle = createElement('div', 'akv-editor-title', '编辑渠道');
         const channelName = makeInput('渠道名称，例如：Vaaya', 100);
-        const channelUrl = makeInput('基础 URL，例如：https://example.com/v1', 1000);
+        const channelUrl = makeInput('基础 URL，例如：https://example.com/v1', 10000);
         channelUrl.type = 'url';
         const channelSource = makeInput('来源分类，例如：小克、自建、打野', 80);
         const channelTags = makeInput('模型标签，用逗号分隔：Gemini, Claude', 500);
+        const tags = tagChooser(channelTags);
         const channelStatus = document.createElement('select');
         channelStatus.className = 'akv-input';
         channelStatus.append(new Option('正常', 'active'), new Option('暂时失效', 'invalid'));
@@ -220,6 +641,9 @@
             makeField('基础 URL', channelUrl),
             makeField('来源分类', channelSource),
             makeField('模型标签', channelTags),
+            tags.group,
+            createElement('span', 'akv-field-label', '新加入的 Key 默认使用以下设置，已有 Key 保持原样'),
+            channelDefaults.wrap,
             makeField('渠道状态', channelStatus),
             makeField('备注', channelNotes),
             channelEditorActions,
@@ -235,10 +659,6 @@
         const keyStatus = document.createElement('select');
         keyStatus.className = 'akv-input';
         keyStatus.append(new Option('正常', 'active'), new Option('暂时失效', 'invalid'));
-        const keyRefreshDay = makeInput('可选：每月几号刷新（1–31）', 2);
-        keyRefreshDay.type = 'number';
-        keyRefreshDay.min = '1';
-        keyRefreshDay.max = '31';
         const keyExpiresAt = makeInput('', 10);
         keyExpiresAt.type = 'date';
         const keyNotes = document.createElement('textarea');
@@ -253,7 +673,7 @@
             makeField('Key 名称', keyName),
             makeField('Key 明文', keyValue),
             makeField('Key 状态', keyStatus),
-            makeField('月度刷新日', keyRefreshDay),
+            keyDefaults.wrap,
             makeField('到期日期', keyExpiresAt),
             makeField('备注', keyNotes),
             keyEditorActions,
@@ -264,7 +684,7 @@
         fileInput.accept = '.json,application/json';
         fileInput.hidden = true;
 
-        main.append(list, channelEditor, keyEditor);
+        main.append(list, inbox.panel, channelEditor, keyEditor);
         sheet.append(handle, header, toolbar, main, fileInput);
         overlay.appendChild(sheet);
         document.body.appendChild(overlay);
@@ -273,7 +693,7 @@
             overlay,
             sheet,
             count,
-            addChannelButton,
+            home, inbox, pendingButton, cards, tags, channelDefaults, keyDefaults,
             menu,
             toolbar,
             search,
@@ -292,7 +712,6 @@
             keyName,
             keyValue,
             keyStatus,
-            keyRefreshDay,
             keyExpiresAt,
             keyNotes,
             fileInput,
@@ -310,7 +729,7 @@
             event.stopPropagation();
             if (!event.target.closest('.akv-menu-wrap')) menu.hidden = true;
         });
-        addChannelButton.addEventListener('click', () => openChannelEditor());
+        pendingButton.onclick = () => showView('pending');
         themeButton.addEventListener('click', () => {
             const theme = sheet.dataset.akvTheme === 'dark' ? 'light' : 'dark';
             try {
@@ -348,6 +767,7 @@
         filter.addEventListener('change', renderList);
         document.addEventListener('keydown', event => {
             if (event.key !== 'Escape' || !overlay.classList.contains('is-open')) return;
+            event.preventDefault();
             handleBackOrClose();
         });
     }
@@ -373,7 +793,7 @@
             ui.menu.hidden = true;
             return;
         }
-        if (!ui.channelEditor.hidden || !ui.keyEditor.hidden) {
+        if (!ui.inbox.panel.hidden || !ui.channelEditor.hidden || !ui.keyEditor.hidden) {
             showView('list');
             return;
         }
@@ -406,6 +826,10 @@
     function openVault() {
         buildUi();
         state = loadState();
+        if (storedSnapshot === undefined) {
+            window.alert('无法读取原密钥仓库，已停止写入。请保留浏览器数据并检查站点存储权限。');
+            return;
+        }
         showView('list');
         setVaultOpen(true);
     }
@@ -423,17 +847,21 @@
         ui.list.hidden = view !== 'list';
         ui.channelEditor.hidden = view !== 'channel';
         ui.keyEditor.hidden = view !== 'key';
-        ui.addChannelButton.hidden = view !== 'list';
+        ui.inbox.panel.hidden = view !== 'pending';
+        if (view === 'pending') ui.inbox.refresh();
+        else marked.clear();
         if (view === 'list') renderList();
     }
 
-    function openChannelEditor(channel = null) {
+    function openChannelEditor(channel) {
         editingChannelId = channel?.id || null;
-        ui.channelEditorTitle.textContent = channel ? '编辑渠道' : '新建渠道';
+        ui.channelEditorTitle.textContent = '编辑渠道';
         ui.channelName.value = channel?.name || '';
-        ui.channelUrl.value = channel?.url || readPageValue(URL_SELECTORS) || '';
+        ui.channelUrl.value = channel.url;
         ui.channelSource.value = channel?.source || '';
         ui.channelTags.value = channel?.tags?.join(', ') || '';
+        ui.tags.refresh();
+        ui.channelDefaults.set(channel?.defaults);
         ui.channelStatus.value = channel?.status || 'active';
         ui.channelNotes.value = channel?.notes || '';
         showView('channel');
@@ -444,19 +872,23 @@
         event.preventDefault();
         const name = ui.channelName.value.trim();
         const url = ui.channelUrl.value.trim();
-        if (!name || !url) {
-            toast('渠道名称和 URL 不能空着', 'error');
+        if (!name || (!endpoint(url) && url !== findChannel(editingChannelId)?.url)) {
+            toast('请填写名称和有效的 HTTP(S) 地址', 'error');
             (!name ? ui.channelName : ui.channelUrl).focus();
             return;
         }
 
         const now = new Date().toISOString();
-        const old = editingChannelId ? findChannel(editingChannelId) : null;
+        const old = findChannel(editingChannelId);
+        if (!old) return toast('渠道已改变，请重新打开', 'error');
+        if (old.keys.length && url !== old.url && endpoint(old.url) !== endpoint(url) &&
+            !window.confirm('修改地址后，该渠道所有 Key 的额度查询都会使用新地址。确定修改？')) return;
         const channel = normalizeChannel({
             ...old,
             id: old?.id || makeId('channel'),
             name,
             url,
+            defaults: ui.channelDefaults.get(),
             source: ui.channelSource.value.trim(),
             tags: parseTags(ui.channelTags.value),
             status: ui.channelStatus.value,
@@ -466,27 +898,22 @@
             updatedAt: now,
         });
 
-        if (old) {
-            const index = state.channels.findIndex(entry => entry.id === old.id);
-            state.channels[index] = channel;
-        } else {
-            state.channels.push(channel);
-        }
-        saveState();
+        state.channels[state.channels.indexOf(old)] = channel;
+        if (!saveState()) return;
         expandedChannelId = channel.id;
         editingChannelId = null;
         showView('list');
-        toast(old ? '渠道已更新' : '渠道已经放进仓库啦');
+        toast('渠道已更新');
     }
 
-    function openKeyEditor(channel, key = null) {
+    function openKeyEditor(channel, key) {
         editingKeyChannelId = channel.id;
         editingKeyId = key?.id || null;
-        ui.keyEditorTitle.textContent = key ? `编辑 ${key.name}` : `给 ${channel.name} 添加 Key`;
+        ui.keyEditorTitle.textContent = `编辑 ${key.name}`;
         ui.keyName.value = key?.name || '';
-        ui.keyValue.value = key?.value || readPageValue(KEY_SELECTORS) || '';
+        ui.keyValue.value = key.value;
         ui.keyStatus.value = key?.status || 'active';
-        ui.keyRefreshDay.value = key?.refreshDay || '';
+        ui.keyDefaults.set(key);
         ui.keyExpiresAt.value = key?.expiresAt || '';
         ui.keyNotes.value = key?.notes || '';
         showView('key');
@@ -509,33 +936,33 @@
         }
 
         const now = new Date().toISOString();
-        const old = editingKeyId ? channel.keys.find(entry => entry.id === editingKeyId) : null;
+        const old = channel.keys.find(entry => entry.id === editingKeyId);
+        if (!old) return toast('Key 已改变，请重新打开', 'error');
+        if (old?.value !== value && channel.keys.some(k => k.id !== old?.id && k.value === value)) {
+            return toast('这个渠道已有相同的 Key', 'info');
+        }
         const key = normalizeKey({
             ...old,
             id: old?.id || makeId('key'),
-            name: ui.keyName.value.trim() || `Key ${channel.keys.length + 1}`,
+            name: ui.keyName.value.trim() || old.name,
             value,
             status: ui.keyStatus.value,
-            refreshDay: ui.keyRefreshDay.value ? Number(ui.keyRefreshDay.value) : null,
+            ...ui.keyDefaults.get(),
+            balance: old?.value === value ? old.balance : undefined,
             expiresAt: ui.keyExpiresAt.value,
             notes: ui.keyNotes.value.trim(),
             createdAt: old?.createdAt || now,
             updatedAt: now,
         });
 
-        if (old) {
-            const index = channel.keys.findIndex(entry => entry.id === old.id);
-            channel.keys[index] = key;
-        } else {
-            channel.keys.push(key);
-        }
+        channel.keys[channel.keys.indexOf(old)] = key;
         channel.updatedAt = now;
-        saveState();
+        if (!saveState()) return;
         expandedChannelId = channel.id;
         editingKeyId = null;
         editingKeyChannelId = null;
         showView('list');
-        toast(old ? 'Key 已更新' : 'Key 已添加');
+        toast('Key 已更新');
     }
 
     function parseTags(value) {
@@ -550,26 +977,26 @@
         if (!ui.list) return;
         const query = ui.search.value.trim().toLocaleLowerCase('zh-CN');
         const filter = ui.filter.value;
-        const channels = [...state.channels]
+        const channels = sortedChannels()
             .filter(channel => matchesChannelFilter(channel, filter))
-            .filter(channel => !query || channelSearchText(channel).includes(query))
-            .sort((left, right) => {
-                if (left.status !== right.status) return left.status === 'active' ? -1 : 1;
-                return String(right.updatedAt).localeCompare(String(left.updatedAt));
-            });
+            .filter(channel => !query || channelSearchText(channel).includes(query));
 
-        ui.count.textContent = `${state.channels.length} 个渠道`;
-        ui.list.replaceChildren();
+        ui.count.textContent = state.channels.length + ' 个渠道';
+        ui.pendingButton.hidden = !state.pending.length;
+        ui.pendingButton.textContent = '待整理 · ' + state.pending.length + ' 把 Key     ›';
+        ui.cards.replaceChildren();
+        ui.home.update();
+        if (supplement && !findChannel(supplement.fixed)) supplement = null;
         if (!channels.length) {
             const empty = createElement('div', 'akv-empty');
             empty.append(
                 createElement('div', 'akv-empty-icon', '🔐'),
                 createElement('div', 'akv-empty-text', state.channels.length ? '没有找到匹配的渠道' : '仓库还是空的，先存一个渠道吧'),
             );
-            ui.list.appendChild(empty);
+            ui.cards.appendChild(empty);
             return;
         }
-        for (const channel of channels) ui.list.appendChild(buildChannelCard(channel));
+        for (const channel of channels) ui.cards.appendChild(buildChannelCard(channel));
     }
 
     function matchesChannelFilter(channel, filter) {
@@ -602,6 +1029,7 @@
         const summaryText = createElement('span', 'akv-channel-summary-text');
         const titleLine = createElement('span', 'akv-channel-title-line');
         const name = createElement('span', 'akv-channel-name', channel.name);
+        if (channel.pinned) titleLine.appendChild(createElement('span', 'akv-pin', '置顶'));
         titleLine.appendChild(name);
         if (channel.source) titleLine.appendChild(makeTag(channel.source, 'source'));
         for (const tag of channel.tags.slice(0, 4)) titleLine.appendChild(makeTag(tag, 'model'));
@@ -640,25 +1068,43 @@
         const editButton = makeButton('编辑渠道', '编辑渠道', 'akv-button akv-soft');
         const toggleButton = makeButton(channel.status === 'invalid' ? '恢复渠道' : '标记失效', channel.status === 'invalid' ? '恢复渠道' : '标记渠道失效', 'akv-button akv-soft');
         const deleteButton = makeButton('删除渠道', '删除整个渠道', 'akv-button akv-danger');
-        channelActions.append(editButton, toggleButton, deleteButton);
+        const pin = makeButton(channel.pinned ? '取消置顶' : '置顶', '切换置顶', 'akv-button');
+        pin.onclick = () => {
+            channel.pinned = !channel.pinned;
+            if (saveState()) renderList();
+        };
+        channelActions.append(editButton, pin, toggleButton, deleteButton);
         if (notes) managePanel.appendChild(notes);
         managePanel.appendChild(channelActions);
 
         const keysHeader = createElement('div', 'akv-keys-header');
         const keysTitle = createElement('strong', '', `Keys · ${channel.keys.length}`);
-        const addKeyButton = makeButton('＋ 添加 Key', '添加 Key', 'akv-button akv-accent');
-        keysHeader.append(keysTitle, addKeyButton);
+        const addKeyButton = makeButton('＋', '给 ' + channel.name + ' 添加 Key', 'akv-icon-button akv-add');
+        keysHeader.append(keysTitle);
         const keyList = createElement('div', 'akv-key-list');
-        if (channel.keys.length) {
-            for (const key of [...channel.keys].sort(sortKeys)) keyList.appendChild(buildKeyCard(channel, key));
-        } else {
-            keyList.appendChild(createElement('div', 'akv-no-keys', '这个渠道还没有 Key'));
+        function showKeys() {
+            if (keyList.childElementCount) return;
+            if (channel.keys.length) {
+                for (const key of [...channel.keys].sort(sortKeys)) keyList.appendChild(buildKeyCard(channel, key));
+            } else {
+                keyList.appendChild(createElement('div', 'akv-no-keys', '这个渠道还没有 Key'));
+            }
         }
+        if (isExpanded) showKeys();
 
         body.append(urlRow, manageToggle, managePanel, keysHeader, keyList);
-        card.append(summary, body);
+        const head = createElement('div', 'akv-channel-head');
+        head.append(summary, addKeyButton);
+        card.append(head, body);
+        if (supplement?.fixed === channel.id) {
+            head.after(supplement.box);
+            supplement.update();
+        }
 
-        summary.addEventListener('click', () => toggleChannel(card, channel.id));
+        summary.addEventListener('click', () => {
+            showKeys();
+            toggleChannel(card, channel.id);
+        });
         urlValue.addEventListener('click', () => urlValue.select());
         fillUrlButton.addEventListener('click', () => fillUrlIntoSillyTavern(channel));
         manageToggle.addEventListener('click', () => {
@@ -671,7 +1117,10 @@
         editButton.addEventListener('click', () => openChannelEditor(channel));
         toggleButton.addEventListener('click', () => toggleChannelStatus(channel));
         deleteButton.addEventListener('click', () => deleteChannel(channel));
-        addKeyButton.addEventListener('click', () => openKeyEditor(channel));
+        addKeyButton.onclick = () => {
+            if (supplement?.fixed === channel.id) dismissSupplement();
+            else openSupplement(channel, card);
+        };
         return card;
     }
 
@@ -726,7 +1175,9 @@
         const name = createElement('strong', 'akv-key-name', key.name);
         const badges = createElement('span', 'akv-key-badges');
         badges.appendChild(createElement('span', `akv-status-badge is-${status}`, statusLabel(status)));
-        if (key.refreshDay) badges.appendChild(createElement('span', 'akv-mini-badge', nextRefreshLabel(key.refreshDay)));
+        const cycle = key.refreshDay ? nextRefreshLabel(key.refreshDay)
+            : key.cycle === 'daily' ? '每日刷新' : key.cycle === 'once' ? '一次性' : '';
+        if (cycle) badges.appendChild(createElement('span', 'akv-mini-badge', cycle));
         if (key.expiresAt) badges.appendChild(createElement('span', 'akv-mini-badge', expiryLabel(key.expiresAt)));
         const actionOpen = expandedKeyActionIds.has(key.id);
         const actionToggle = makeButton('', `展开 ${key.name} 的操作`, 'akv-key-toggle');
@@ -758,6 +1209,8 @@
         actions.append(readBalanceButton, fill, copy, edit, toggle, remove);
 
         card.append(top, value);
+        const policy = [cycle, key.grant && '赠送 ' + key.grant, key.expiresAt && expiryLabel(key.expiresAt)].filter(Boolean);
+        if (policy.length) details.appendChild(createElement('div', 'akv-policy', policy.join(' · ')));
         details.appendChild(balance);
         if (notes) details.appendChild(notes);
         details.appendChild(actions);
@@ -840,7 +1293,7 @@
     function toggleChannelStatus(channel) {
         channel.status = channel.status === 'invalid' ? 'active' : 'invalid';
         channel.updatedAt = new Date().toISOString();
-        saveState();
+        if (!saveState()) return;
         renderList();
         toast(channel.status === 'invalid' ? '渠道已标记失效' : '渠道已恢复');
     }
@@ -849,9 +1302,10 @@
         const count = channel.keys.length;
         const message = `确定删除“${channel.name}”吗？\n该渠道的 URL、备注和 ${count} 把 Key 会一并删除。`;
         if (!window.confirm(message)) return;
+        if (supplement?.fixed === channel.id && !dismissSupplement()) return;
         state.channels = state.channels.filter(entry => entry.id !== channel.id);
         if (expandedChannelId === channel.id) expandedChannelId = null;
-        saveState();
+        if (!saveState()) return;
         renderList();
         toast('整个渠道已删除');
     }
@@ -860,7 +1314,7 @@
         key.status = key.status === 'invalid' ? 'active' : 'invalid';
         key.updatedAt = new Date().toISOString();
         channel.updatedAt = key.updatedAt;
-        saveState();
+        if (!saveState()) return;
         renderList();
         toast(key.status === 'invalid' ? 'Key 已标记失效' : 'Key 已恢复');
     }
@@ -869,7 +1323,7 @@
         if (!window.confirm(`确定删除“${key.name}”吗？`)) return;
         channel.keys = channel.keys.filter(entry => entry.id !== key.id);
         channel.updatedAt = new Date().toISOString();
-        saveState();
+        if (!saveState()) return;
         renderList();
         toast('Key 已删除');
     }
@@ -941,7 +1395,13 @@
     }
 
     function readPageValue(selectors) {
-        return findPageInput(selectors, /$a/)?.value || '';
+        for (const selector of selectors) {
+            const node = document.querySelector(selector);
+            if ((node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) && node.value.trim()) {
+                return node.value;
+            }
+        }
+        return '';
     }
 
     function ensureLauncher() {
@@ -969,7 +1429,7 @@
 
     async function readBalance(channelId, keyId) {
         const channel = findChannel(channelId);
-        if (!channel) return;
+        if (!channel || !endpoint(channel.url)) return;
         const key = channel.keys.find(entry => entry.id === keyId);
         if (!key?.value) {
             toast('没有找到这把 Key', 'error');
@@ -977,7 +1437,7 @@
         }
 
         key.balance = { status: 'loading', text: '正在尝试读取…', detail: '', checkedAt: '' };
-        saveState();
+        if (!saveState()) return;
         expandedKeyActionIds.add(key.id);
         renderList();
 
@@ -1016,13 +1476,14 @@
     }
 
     function setBalance(channel, key, status, text, detail) {
+        if (findChannel(channel.id) !== channel || !channel.keys.includes(key)) return;
         key.balance = {
             status,
             text,
             detail,
             checkedAt: new Date().toISOString(),
         };
-        saveState();
+        if (!saveState()) return;
         expandedChannelId = channel.id;
         expandedKeyActionIds.add(key.id);
         renderList();
@@ -1048,7 +1509,7 @@
         const root = clean.replace(/\/v1$/i, '');
         const host = safeHost(clean);
         const candidates = [];
-        if (host.includes('openrouter.ai')) candidates.push('https://openrouter.ai/api/v1/auth/key');
+        if (host === 'openrouter.ai' || host.endsWith('.openrouter.ai')) candidates.push('https://openrouter.ai/api/v1/auth/key');
         candidates.push(
             `${root}/dashboard/billing/credit_grants`,
             `${clean}/balance`,
@@ -1077,6 +1538,7 @@
                     Accept: 'application/json',
                 },
                 credentials: 'omit',
+                redirect: 'error',
                 signal: controller.signal,
             });
         } finally {
@@ -1138,9 +1600,11 @@
 
     function exportBackup() {
         if (!window.confirm('导出的 JSON 会包含全部明文 Key。请妥善保管，仍要继续吗？')) return;
+        if (storedSnapshot === undefined) return toast('无法读取原仓库，请检查站点存储', 'error');
         const payload = {
             type: BACKUP_TYPE,
-            version: 2,
+            version: 3,
+            pending: state.pending,
             exportedAt: new Date().toISOString(),
             channels: state.channels,
         };
@@ -1163,16 +1627,44 @@
             const parsed = JSON.parse(await file.text());
             const channels = Array.isArray(parsed) ? parsed : parsed.channels;
             if (!Array.isArray(channels)) throw new Error('Invalid backup');
-            const incoming = channels.map(normalizeChannel).filter(channel => channel.url);
-            if (!window.confirm(`将导入 ${incoming.length} 个渠道。同 ID 的渠道会被覆盖，继续吗？`)) return;
-            const byId = new Map(state.channels.map(channel => [channel.id, channel]));
-            for (const channel of incoming) byId.set(channel.id, channel);
-            state.channels = [...byId.values()];
-            saveState();
-            renderList();
-            toast(`成功导入 ${incoming.length} 个渠道`);
+            const pending = parsed.pending ?? [];
+            const valid = k => k && typeof k.value === 'string' && k.value.length;
+            if (!Array.isArray(pending) || !pending.every(valid) ||
+                !channels.every(c => c && c.url && Array.isArray(c.keys) && c.keys.every(valid))) {
+                throw new Error('Invalid backup');
+            }
+            const incoming = channels.map(normalizeChannel);
+            if (!window.confirm('导入 ' + incoming.length + ' 个渠道和 ' + pending.length +
+                ' 把暂存 Key？同一渠道只补充缺少的 Key，本地记录保留。')) return;
+            const ids = new Set(state.channels.flatMap(c => c.keys.map(k => k.id)));
+            for (const key of state.pending) ids.add(key.id);
+            function mergeKeys(list, extra) {
+                const seen = new Set(list.map(k => k.value));
+                for (const key of extra) {
+                    if (seen.has(key.value)) continue;
+                    if (ids.has(key.id)) key.id = makeId('key');
+                    ids.add(key.id);
+                    seen.add(key.value);
+                    list.push(key);
+                }
+            }
+            for (const channel of incoming) {
+                const old = findChannel(channel.id);
+                if (old && (old.url === channel.url ||
+                    (endpoint(old.url) && endpoint(old.url) === endpoint(channel.url)))) {
+                    mergeKeys(old.keys, channel.keys);
+                } else {
+                    if (old) channel.id = makeId('channel');
+                    const keys = [];
+                    mergeKeys(keys, channel.keys);
+                    state.channels.push({ ...channel, keys });
+                }
+            }
+            mergeKeys(state.pending, pending.map(normalizeKey));
+            if (!saveState()) return;
+            showView('list');
+            toast('已合并备份，原有记录已保留');
         } catch (error) {
-            console.error(`[${EXTENSION_ID}] Import failed`, error);
             toast('这个备份文件读不出来', 'error');
         }
     }
@@ -1185,7 +1677,7 @@
             launcherTimer = setTimeout(ensureLauncher, 120);
         });
         launcherObserver.observe(document.body, { childList: true, subtree: true });
-        console.info(`[${EXTENSION_ID}] ready v0.3.1`);
+        console.info(`[${EXTENSION_ID}] ready v0.4.0`);
     }
 
     if (document.readyState === 'loading') {
