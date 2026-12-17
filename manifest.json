@@ -3,9 +3,9 @@
   "loading_order": 21,
   "requires": [],
   "optional": [],
-  "js": "index.js?v=041",
-  "css": "style.css?v=041",
+  "js": "index.js?v=042",
+  "css": "style.css?v=042",
   "author": "Dio",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "homePage": ""
 }

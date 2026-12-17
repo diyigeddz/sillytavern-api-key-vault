@@ -1036,7 +1036,7 @@
         const isExpanded = expandedChannelId === channel.id;
         if (isExpanded) card.classList.add('is-expanded');
 
-        const summary = makeButton('', `展开 ${channel.name}`, 'akv-channel-summary');
+        const summary = makeButton('', channel.name, 'akv-channel-summary');
         summary.setAttribute('aria-expanded', String(isExpanded));
         const summaryText = createElement('span', 'akv-channel-summary-text');
         const titleLine = createElement('span', 'akv-channel-title-line');
@@ -1051,8 +1051,12 @@
         const url = createElement('span', 'akv-channel-url', channel.url);
         const meta = createElement('span', 'akv-channel-meta', keyCountSummary(channel));
         summaryText.append(titleLine, tags, url, meta);
-        const chevron = createElement('span', 'akv-chevron', '⌄');
-        summary.append(summaryText, chevron);
+        summary.append(summaryText);
+        const fold = makeButton('', '展开或收起 ' + channel.name, 'akv-fold');
+        fold.setAttribute('aria-expanded', String(isExpanded));
+        const chevron = createElement('span', 'akv-chevron');
+        chevron.setAttribute('aria-hidden', 'true');
+        fold.appendChild(chevron);
 
         const body = createElement('div', 'akv-channel-body');
         body.hidden = !isExpanded;
@@ -1063,7 +1067,7 @@
         urlValue.readOnly = true;
         urlValue.spellcheck = false;
         urlValue.setAttribute('aria-label', `${channel.name} URL`);
-        const fillUrlButton = makeButton('插入 URL', '只填入酒馆 URL 输入框', 'akv-button akv-url-fill');
+        const fillUrlButton = makeButton('仅填 URL', '只填入酒馆 URL 输入框', 'akv-button akv-url-fill');
         const notes = channel.notes ? createElement('div', 'akv-channel-notes', channel.notes) : null;
         const channelActions = createElement('div', 'akv-channel-actions');
         const editButton = makeButton('编辑渠道', '编辑渠道', 'akv-button akv-soft');
@@ -1090,17 +1094,19 @@
         if (notes) body.appendChild(notes);
         body.appendChild(keyList);
         const head = createElement('div', 'akv-channel-head');
-        head.append(summary, makeStatusButton(channel, null, card), addKeyButton);
+        head.append(summary, makeStatusButton(channel, null, card), addKeyButton, fold);
         card.append(head, body);
         if (supplement?.fixed === channel.id) {
             head.after(supplement.box);
             supplement.update();
         }
 
-        summary.addEventListener('click', () => {
+        const toggle = () => {
             showKeys();
             toggleChannel(card, channel.id);
-        });
+        };
+        summary.addEventListener('click', toggle);
+        fold.addEventListener('click', toggle);
         urlValue.addEventListener('click', () => urlValue.select());
         fillUrlButton.addEventListener('click', () => fillUrlIntoSillyTavern(channel));
         editButton.addEventListener('click', () => openChannelEditor(channel));
@@ -1174,10 +1180,12 @@
 
         const notes = key.notes ? createElement('div', 'akv-key-notes', key.notes) : null;
         const actions = createElement('div', 'akv-key-actions');
-        const readBalanceButton = makeButton('读取额度', '读取这把 Key 的额度', 'akv-key-action akv-key-balance');
-        const fill = makeButton('插入 Key', '只填入酒馆密钥输入框', 'akv-key-action akv-fill');
+        const readBalanceButton = makeButton('查额度', '读取这把 Key 的额度', 'akv-key-action akv-key-balance');
+        const pair = makeButton('整套填入', '同时填入此渠道 URL 和这把 Key', 'akv-key-action akv-fill');
+        const fill = makeButton('仅 Key', '只填入酒馆密钥输入框', 'akv-key-action');
         const copy = makeButton('复制', '复制到系统剪贴板', 'akv-key-action');
-        actions.append(fill, copy, readBalanceButton);
+        actions.append(pair, fill, copy, readBalanceButton);
+        pair.addEventListener('click', () => fillPair(channel, key));
 
         card.append(top, value);
         const policy = [cycle, key.grant && '赠送 ' + key.grant, key.expiresAt && expiryLabel(key.expiresAt)].filter(Boolean);
@@ -1236,18 +1244,25 @@
 
     function setChannelExpanded(card, expanded) {
         card.classList.toggle('is-expanded', expanded);
-        card.querySelector('.akv-channel-summary')?.setAttribute('aria-expanded', String(expanded));
+        for (const button of card.querySelectorAll('.akv-channel-summary, .akv-fold')) {
+            button.setAttribute('aria-expanded', String(expanded));
+        }
         const body = card.querySelector('.akv-channel-body');
         if (body) body.hidden = !expanded;
     }
 
     function toggleChannel(card, id) {
         const expand = !card.classList.contains('is-expanded');
+        const listTop = ui.list.getBoundingClientRect().top;
+        const head = card.querySelector('.akv-channel-head');
+        const offset = Math.max(0, head.getBoundingClientRect().top - listTop);
         const previous = ui.list.querySelector('.akv-channel.is-expanded');
         if (previous && previous !== card) setChannelExpanded(previous, false);
         setChannelExpanded(card, expand);
         expandedChannelId = expand ? id : null;
-        if (expand) requestAnimationFrame(() => card.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+        // Keep the same header in reach after collapsing a tall channel.
+        const target = expand ? Math.min(offset, Math.max(0, ui.list.clientHeight - head.offsetHeight - 180)) : offset;
+        ui.list.scrollTop += card.getBoundingClientRect().top - listTop - target;
     }
 
     // Keep the user's place while marking several rows in succession.
@@ -1347,11 +1362,49 @@
         toast(`已插入 ${channel.name} · ${key.name}`);
     }
 
+    function fillPair(channel, key) {
+        // Only accept known custom-provider fields. Never infer a secret field from nearby labels.
+        const urlInput = findPageInput(URL_SELECTORS, null);
+        const keyInput = findPageInput(KEY_SELECTORS, null);
+        const fields = [urlInput, keyInput];
+        if (urlInput === keyInput || fields.some(input => !input || input.disabled || input.readOnly ||
+            input.closest('#akv-overlay') || !['text', 'url', 'password', 'textarea'].includes(input.type))) {
+            toast('请先打开酒馆的自定义接口配置，两个输入框都需要可用', 'error');
+            return;
+        }
+        if (!channel.url || !key.value || !endpoint(channel.url)) {
+            toast('请先检查渠道地址和 Key', 'error');
+            return;
+        }
+        const originals = fields.map(field => field.value);
+        try {
+            // Write both values before firing either field's listeners.
+            writeValue(urlInput, channel.url);
+            writeValue(keyInput, key.value);
+            if (urlInput.value !== channel.url || keyInput.value !== key.value) throw Error();
+        } catch {
+            fields.forEach((field, i) => { field.value = originals[i]; });
+            toast('无法完整填入，已保留原配置', 'error');
+            return;
+        }
+        notifyInput(urlInput);
+        notifyInput(keyInput);
+        toast('已填入 URL 和 Key · ' + channel.name + ' / ' + key.name);
+    }
+
     function setInputValue(input, value) {
+        writeValue(input, value);
+        notifyInput(input);
+    }
+
+    function writeValue(input, value) {
         const prototype = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
         if (setter) setter.call(input, value);
         else input.value = value;
+    }
+
+    function notifyInput(input) {
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
     }
@@ -1380,6 +1433,7 @@
             const element = document.querySelector(selector);
             if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) return element;
         }
+        if (!labelPattern) return null;
         const candidates = [...document.querySelectorAll('label, h4, h5, .title_restorable, .settings-section-title, div, span')]
             .filter(element => labelPattern.test((element.textContent || '').trim()) && (element.textContent || '').trim().length < 80);
         for (const label of candidates) {
@@ -1674,7 +1728,7 @@
             launcherTimer = setTimeout(ensureLauncher, 120);
         });
         launcherObserver.observe(document.body, { childList: true, subtree: true });
-        console.info(`[${EXTENSION_ID}] ready v0.4.1`);
+        console.info(`[${EXTENSION_ID}] ready v0.4.2`);
     }
 
     if (document.readyState === 'loading') {
